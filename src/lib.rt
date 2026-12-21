@@ -1,0 +1,740 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-smtp`: Sans-I/O RFC 5321 SMTP client state machine, RFC 5322 / MIME email builder,
+//! and RFC 8463 `ed25519-sha256` `relaxed/relaxed` DKIM signer & verifier.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use rattle_crypto::ed25519::{ed25519_sign, ed25519_verify};
+use rattle_crypto::encoding::{decode_base64, encode_base64};
+use rattle_crypto::sha256::sha256;
+use rattle_time::UtcDateTime;
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SmtpError {
+    HeaderInjection,
+    EmptyRecipients,
+    InvalidReplyCode,
+    UnexpectedServerReply { code: u16, text: String },
+    StartTlsUnsupported,
+    MalformedDkimHeader,
+}
+
+fn validate_no_crlf(s: &str) -> Result<(), SmtpError> {
+    if s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        Err(SmtpError::HeaderInjection)
+    } else {
+        Ok(())
+    }
+}
+
+fn wrap_base64_76(data: &[u8]) -> String {
+    let b64 = encode_base64(data);
+    let mut out = String::with_capacity(b64.len() + (b64.len() / 76) * 2 + 4);
+    for chunk in b64.as_bytes().chunks(76) {
+        if let Ok(s) = core::str::from_utf8(chunk) {
+            out.push_str(s);
+            out.push_str("\r\n");
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+pub struct EmailAttachment {
+    pub filename: String,
+    pub content_type: String,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EmailMessage {
+    pub from: String,
+    pub to: Vec<String>,
+    pub subject: String,
+    pub message_id: String,
+    pub date: UtcDateTime,
+    pub text_body: String,
+    pub html_body: Option<String>,
+    pub attachments: Vec<EmailAttachment>,
+}
+
+impl EmailMessage {
+    pub fn new(
+        from: impl Into<String>,
+        to: Vec<String>,
+        subject: impl Into<String>,
+        message_id: impl Into<String>,
+        date: UtcDateTime,
+        text_body: impl Into<String>,
+    ) -> EmailMessage {
+        EmailMessage {
+            from: from.into(),
+            to,
+            subject: subject.into(),
+            message_id: message_id.into(),
+            date,
+            text_body: text_body.into(),
+            html_body: None,
+            attachments: Vec::new(),
+        }
+    }
+
+    pub fn with_html(mut self, html: impl Into<String>) -> EmailMessage {
+        self.html_body = Some(html.into());
+        self
+    }
+
+    pub fn with_attachment(
+        mut self,
+        filename: impl Into<String>,
+        content_type: impl Into<String>,
+        data: Vec<u8>,
+    ) -> EmailMessage {
+        self.attachments.push(EmailAttachment {
+            filename: filename.into(),
+            content_type: content_type.into(),
+            data,
+        });
+        self
+    }
+
+    /// Formats the complete RFC 5322 + MIME message (`\r\n` line endings).
+    pub fn build_rfc5322(&self, boundary_seed: &str) -> Result<String, SmtpError> {
+        if self.to.is_empty() {
+            return Err(SmtpError::EmptyRecipients);
+        }
+        validate_no_crlf(&self.from)?;
+        validate_no_crlf(&self.subject)?;
+        validate_no_crlf(&self.message_id)?;
+        validate_no_crlf(boundary_seed)?;
+        for rcpt in &self.to {
+            validate_no_crlf(rcpt)?;
+        }
+
+        let mut msg = String::new();
+        msg.push_str(&format!("Date: {}\r\n", self.date.to_http_date()));
+        msg.push_str(&format!("From: {}\r\n", self.from));
+        msg.push_str(&format!("To: {}\r\n", self.to.join(", ")));
+        msg.push_str(&format!("Subject: {}\r\n", self.subject));
+        msg.push_str(&format!("Message-ID: <{}>\r\n", self.message_id));
+        msg.push_str("MIME-Version: 1.0\r\n");
+
+        let alt_boundary = format!("alt_{}", boundary_seed);
+        let mix_boundary = format!("mix_{}", boundary_seed);
+
+        if self.attachments.is_empty() && self.html_body.is_none() {
+            msg.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+            msg.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+            msg.push_str(&wrap_base64_76(self.text_body.as_bytes()));
+        } else if self.attachments.is_empty() {
+            let html = self.html_body.as_ref().unwrap();
+            msg.push_str(&format!(
+                "Content-Type: multipart/alternative; boundary=\"{}\"\r\n\r\n",
+                alt_boundary
+            ));
+            append_alt_parts(&mut msg, &alt_boundary, &self.text_body, Some(html));
+        } else {
+            for att in &self.attachments {
+                validate_no_crlf(&att.filename)?;
+                validate_no_crlf(&att.content_type)?;
+            }
+            msg.push_str(&format!(
+                "Content-Type: multipart/mixed; boundary=\"{}\"\r\n\r\n",
+                mix_boundary
+            ));
+            msg.push_str(&format!("--{}\r\n", mix_boundary));
+            if let Some(ref html) = self.html_body {
+                msg.push_str(&format!(
+                    "Content-Type: multipart/alternative; boundary=\"{}\"\r\n\r\n",
+                    alt_boundary
+                ));
+                append_alt_parts(&mut msg, &alt_boundary, &self.text_body, Some(html));
+            } else {
+                msg.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+                msg.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+                msg.push_str(&wrap_base64_76(self.text_body.as_bytes()));
+            }
+            for att in &self.attachments {
+                msg.push_str(&format!("--{}\r\n", mix_boundary));
+                msg.push_str(&format!("Content-Type: {}\r\n", att.content_type));
+                msg.push_str(&format!(
+                    "Content-Disposition: attachment; filename=\"{}\"\r\n",
+                    att.filename.replace('"', "")
+                ));
+                msg.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+                msg.push_str(&wrap_base64_76(&att.data));
+            }
+            msg.push_str(&format!("--{}--\r\n", mix_boundary));
+        }
+
+        Ok(msg)
+    }
+}
+
+fn append_alt_parts(msg: &mut String, boundary: &str, text: &str, html: Option<&str>) {
+    msg.push_str(&format!("--{}\r\n", boundary));
+    msg.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+    msg.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+    msg.push_str(&wrap_base64_76(text.as_bytes()));
+    if let Some(h) = html {
+        msg.push_str(&format!("--{}\r\n", boundary));
+        msg.push_str("Content-Type: text/html; charset=utf-8\r\n");
+        msg.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+        msg.push_str(&wrap_base64_76(h.as_bytes()));
+    }
+    msg.push_str(&format!("--{}--\r\n", boundary));
+}
+
+// ---------------------------------------------------------------------------
+// RFC 6376 / RFC 8463 Ed25519-SHA256 DKIM Signer & Verifier (relaxed/relaxed)
+// ---------------------------------------------------------------------------
+
+fn canonicalize_relaxed_header(name: &str, value: &str) -> String {
+    let mut collapsed = String::with_capacity(value.len());
+    let mut prev_ws = false;
+    for ch in value.replace("\r\n", "").trim().chars() {
+        if ch == ' ' || ch == '\t' {
+            if !prev_ws {
+                collapsed.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_ws = false;
+        }
+    }
+    format!("{}:{}", name.trim().to_ascii_lowercase(), collapsed)
+}
+
+fn canonicalize_relaxed_body(body: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in body.split("\r\n") {
+        let trimmed_end = raw_line.trim_end_matches([' ', '\t']);
+        let mut line = String::with_capacity(trimmed_end.len());
+        let mut prev_ws = false;
+        for ch in trimmed_end.chars() {
+            if ch == ' ' || ch == '\t' {
+                if !prev_ws {
+                    line.push(' ');
+                    prev_ws = true;
+                }
+            } else {
+                line.push(ch);
+                prev_ws = false;
+            }
+        }
+        lines.push(line);
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        let mut out = lines.join("\r\n");
+        out.push_str("\r\n");
+        out
+    }
+}
+
+fn split_headers_and_body(rfc5322_msg: &str) -> Result<(Vec<(String, String)>, &str), SmtpError> {
+    let (hdr_block, body) = rfc5322_msg
+        .split_once("\r\n\r\n")
+        .ok_or(SmtpError::MalformedDkimHeader)?;
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in hdr_block.split("\r\n") {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some(last) = headers.last_mut() {
+                last.1.push(' ');
+                last.1.push_str(line.trim());
+            }
+        } else if let Some((k, v)) = line.split_once(':') {
+            headers.push((String::from(k.trim()), String::from(v.trim())));
+        }
+    }
+    Ok((headers, body))
+}
+
+/// Prepends an RFC 8463 `DKIM-Signature` (`a=ed25519-sha256; c=relaxed/relaxed`) header to `rfc5322_msg`.
+pub fn dkim_sign_ed25519(
+    rfc5322_msg: &str,
+    domain: &str,
+    selector: &str,
+    timestamp_unix: u64,
+    ed25519_seed: &[u8; 32],
+) -> Result<String, SmtpError> {
+    validate_no_crlf(domain)?;
+    validate_no_crlf(selector)?;
+    let (headers, body) = split_headers_and_body(rfc5322_msg)?;
+
+    let canon_body = canonicalize_relaxed_body(body);
+    let bh_b64 = encode_base64(&sha256(canon_body.as_bytes()));
+
+    let wanted = ["date", "from", "to", "subject", "message-id"];
+    let mut signed_hdr_names = Vec::new();
+    let mut data_to_hash = String::new();
+
+    for &target in &wanted {
+        if let Some((k, v)) = headers
+            .iter()
+            .find(|(hk, _)| hk.eq_ignore_ascii_case(target))
+        {
+            signed_hdr_names.push(target);
+            data_to_hash.push_str(&canonicalize_relaxed_header(k, v));
+            data_to_hash.push_str("\r\n");
+        }
+    }
+    let h_list = signed_hdr_names.join(":");
+    let dkim_value_without_sig = format!(
+        "v=1; a=ed25519-sha256; c=relaxed/relaxed; d={}; s={}; t={}; h={}; bh={}; b=",
+        domain, selector, timestamp_unix, h_list, bh_b64
+    );
+
+    // Note: trailing CRLF omitted on the DKIM-Signature header itself per RFC 6376 §3.7!
+    data_to_hash.push_str(&canonicalize_relaxed_header(
+        "DKIM-Signature",
+        &dkim_value_without_sig,
+    ));
+
+    // RFC 8463 §3.2: ed25519-sha256 signs the 32-byte SHA-256 digest of the canonicalized headers!
+    let header_hash = sha256(data_to_hash.as_bytes());
+    let sig = ed25519_sign(ed25519_seed, &header_hash);
+    let sig_b64 = encode_base64(&sig);
+
+    Ok(format!(
+        "DKIM-Signature: {}{}\r\n{}",
+        dkim_value_without_sig, sig_b64, rfc5322_msg
+    ))
+}
+
+/// Verifies an RFC 8463 `ed25519-sha256` `relaxed/relaxed` `DKIM-Signature` on `signed_msg`.
+pub fn dkim_verify_ed25519(signed_msg: &str, public_key_32: &[u8; 32]) -> Result<bool, SmtpError> {
+    let (headers, body) = split_headers_and_body(signed_msg)?;
+    let (_, dkim_val) = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("dkim-signature"))
+        .ok_or(SmtpError::MalformedDkimHeader)?;
+
+    let mut h_tag = None;
+    let mut bh_tag = None;
+    let mut b_tag = None;
+    for part in dkim_val.split(';') {
+        if let Some((tk, tv)) = part.trim().split_once('=') {
+            match tk.trim() {
+                "h" => h_tag = Some(tv.trim()),
+                "bh" => bh_tag = Some(tv.trim()),
+                "b" => b_tag = Some(tv.trim()),
+                _ => {}
+            }
+        }
+    }
+    let h_str = h_tag.ok_or(SmtpError::MalformedDkimHeader)?;
+    let bh_expected = bh_tag.ok_or(SmtpError::MalformedDkimHeader)?;
+    let b_b64 = b_tag.ok_or(SmtpError::MalformedDkimHeader)?;
+
+    let canon_body = canonicalize_relaxed_body(body);
+    let bh_actual = encode_base64(&sha256(canon_body.as_bytes()));
+    if bh_actual != bh_expected {
+        return Ok(false);
+    }
+
+    let mut data_to_hash = String::new();
+    for h_name in h_str.split(':') {
+        let target = h_name.trim();
+        let (k, v) = headers
+            .iter()
+            .find(|(hk, _)| hk.eq_ignore_ascii_case(target))
+            .ok_or(SmtpError::MalformedDkimHeader)?;
+        data_to_hash.push_str(&canonicalize_relaxed_header(k, v));
+        data_to_hash.push_str("\r\n");
+    }
+
+    // Strip the signature value after `b=`
+    let b_pos = dkim_val
+        .rfind("b=")
+        .ok_or(SmtpError::MalformedDkimHeader)?;
+    let dkim_without_sig = &dkim_val[..b_pos + 2];
+    data_to_hash.push_str(&canonicalize_relaxed_header(
+        "DKIM-Signature",
+        dkim_without_sig,
+    ));
+
+    let sig_bytes = decode_base64(b_b64).map_err(|_| SmtpError::MalformedDkimHeader)?;
+    if sig_bytes.len() != 64 {
+        return Ok(false);
+    }
+    let mut sig64 = [0u8; 64];
+    sig64.copy_from_slice(&sig_bytes);
+    let header_hash = sha256(data_to_hash.as_bytes());
+    Ok(ed25519_verify(public_key_32, &header_hash, &sig64))
+}
+
+// ---------------------------------------------------------------------------
+// Sans-I/O RFC 5321 SMTP Client State Machine
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub enum SmtpAuth {
+    None,
+    Plain { username: String, password: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmtpState {
+    WaitGreeting,
+    WaitEhloPreTls,
+    WaitStartTlsAck,
+    /// Caller should wrap transport in `rattle_tls::Tls13Client` and call `notify_tls_upgraded()`.
+    ReadyForTlsUpgrade,
+    WaitEhlo,
+    WaitAuthAck,
+    WaitMailFromAck,
+    WaitRcptToAck(usize),
+    WaitDataReady,
+    WaitDataAccepted,
+    WaitQuitAck,
+    Completed,
+    Failed,
+}
+
+/// Applies RFC 5321 §4.5.2 transparency dot-stuffing and appends `\r\n.\r\n`.
+pub fn dot_stuff_smtp_data(raw_msg: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw_msg.len() + 16);
+    for line in raw_msg.split("\r\n") {
+        if line.starts_with('.') {
+            out.push(b'.');
+        }
+        out.extend_from_slice(line.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    // Remove extra trailing \r\n if `raw_msg` already ended with `\r\n` so we don't add a blank line
+    if raw_msg.ends_with("\r\n") && out.len() >= 2 {
+        out.truncate(out.len() - 2);
+    }
+    out.extend_from_slice(b".\r\n");
+    out
+}
+
+pub struct SmtpClient {
+    client_domain: String,
+    require_starttls: bool,
+    auth: SmtpAuth,
+    mail_from: String,
+    rcpt_to: Vec<String>,
+    raw_payload: String,
+
+    state: SmtpState,
+    rx_buf: Vec<u8>,
+    multiline_accum: Vec<String>,
+    tx_buf: Vec<u8>,
+    server_supports_starttls: bool,
+}
+
+impl SmtpClient {
+    pub fn new_transaction(
+        client_domain: impl Into<String>,
+        require_starttls: bool,
+        auth: SmtpAuth,
+        mail_from: impl Into<String>,
+        rcpt_to: Vec<String>,
+        raw_rfc5322_payload: impl Into<String>,
+    ) -> Result<SmtpClient, SmtpError> {
+        let mf = mail_from.into();
+        let cd = client_domain.into();
+        validate_no_crlf(&cd)?;
+        validate_no_crlf(&mf)?;
+        if rcpt_to.is_empty() {
+            return Err(SmtpError::EmptyRecipients);
+        }
+        for r in &rcpt_to {
+            validate_no_crlf(r)?;
+        }
+        Ok(SmtpClient {
+            client_domain: cd,
+            require_starttls,
+            auth,
+            mail_from: mf,
+            rcpt_to,
+            raw_payload: raw_rfc5322_payload.into(),
+            state: SmtpState::WaitGreeting,
+            rx_buf: Vec::new(),
+            multiline_accum: Vec::new(),
+            tx_buf: Vec::new(),
+            server_supports_starttls: false,
+        })
+    }
+
+    pub fn state(&self) -> SmtpState {
+        self.state
+    }
+
+    pub fn take_tx(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.tx_buf)
+    }
+
+    /// Invoked once the underlying socket completes its TLS 1.3 handshake after `STARTTLS`.
+    pub fn notify_tls_upgraded(&mut self) {
+        if self.state == SmtpState::ReadyForTlsUpgrade {
+            self.queue_cmd(&format!("EHLO {}", self.client_domain));
+            self.state = SmtpState::WaitEhlo;
+        }
+    }
+
+    fn queue_cmd(&mut self, cmd: &str) {
+        self.tx_buf.extend_from_slice(cmd.as_bytes());
+        self.tx_buf.extend_from_slice(b"\r\n");
+    }
+
+    pub fn feed_bytes(&mut self, incoming: &[u8]) -> Result<SmtpState, SmtpError> {
+        if self.state == SmtpState::Failed || self.state == SmtpState::Completed {
+            return Ok(self.state);
+        }
+        self.rx_buf.extend_from_slice(incoming);
+
+        while let Some(pos) = self.rx_buf.windows(2).position(|w| w == b"\r\n") {
+            let line_bytes = self.rx_buf[..pos].to_vec();
+            self.rx_buf.drain(..pos + 2);
+            let line = String::from_utf8(line_bytes).map_err(|_| SmtpError::InvalidReplyCode)?;
+            if line.len() < 3 {
+                self.state = SmtpState::Failed;
+                return Err(SmtpError::InvalidReplyCode);
+            }
+            let code = line[..3]
+                .parse::<u16>()
+                .map_err(|_| SmtpError::InvalidReplyCode)?;
+            let sep = line.as_bytes().get(3).copied().unwrap_or(b' ');
+            let text_part = if line.len() > 4 { &line[4..] } else { "" };
+            self.multiline_accum.push(String::from(text_part));
+
+            if sep == b'-' {
+                continue;
+            }
+            let lines = core::mem::take(&mut self.multiline_accum);
+            self.step_reply(code, &lines)?;
+        }
+
+        Ok(self.state)
+    }
+
+    fn step_reply(&mut self, code: u16, lines: &[String]) -> Result<(), SmtpError> {
+        let joined = lines.join("\n");
+        match self.state {
+            SmtpState::WaitGreeting => {
+                if code != 220 {
+                    self.state = SmtpState::Failed;
+                    return Err(SmtpError::UnexpectedServerReply { code, text: joined });
+                }
+                self.queue_cmd(&format!("EHLO {}", self.client_domain));
+                self.state = if self.require_starttls {
+                    SmtpState::WaitEhloPreTls
+                } else {
+                    SmtpState::WaitEhlo
+                };
+            }
+            SmtpState::WaitEhloPreTls => {
+                if code != 250 {
+                    self.state = SmtpState::Failed;
+                    return Err(SmtpError::UnexpectedServerReply { code, text: joined });
+                }
+                self.server_supports_starttls = lines
+                    .iter()
+                    .any(|l| l.trim().eq_ignore_ascii_case("STARTTLS"));
+                if !self.server_supports_starttls {
+                    self.state = SmtpState::Failed;
+                    return Err(SmtpError::StartTlsUnsupported);
+                }
+                self.queue_cmd("STARTTLS");
+                self.state = SmtpState::WaitStartTlsAck;
+            }
+            SmtpState::WaitStartTlsAck => {
+                if code != 220 {
+                    self.state = SmtpState::Failed;
+                    return Err(SmtpError::UnexpectedServerReply { code, text: joined });
+                }
+                self.state = SmtpState::ReadyForTlsUpgrade;
+            }
+            SmtpState::WaitEhlo => {
+                if code != 250 {
+                    self.state = SmtpState::Failed;
+                    return Err(SmtpError::UnexpectedServerReply { code, text: joined });
+                }
+                match &self.auth {
+                    SmtpAuth::None => {
+                        let mf = self.mail_from.clone();
+                        self.queue_cmd(&format!("MAIL FROM:<{}>", mf));
+                        self.state = SmtpState::WaitMailFromAck;
+                    }
+                    SmtpAuth::Plain { username, password } => {
+                        let mut sasl = Vec::with_capacity(2 + username.len() + password.len());
+                        sasl.push(0);
+                        sasl.extend_from_slice(username.as_bytes());
+                        sasl.push(0);
+                        sasl.extend_from_slice(password.as_bytes());
+                        let b64 = encode_base64(&sasl);
+                        self.queue_cmd(&format!("AUTH PLAIN {}", b64));
+                        self.state = SmtpState::WaitAuthAck;
+                    }
+                }
+            }
+            SmtpState::WaitAuthAck => {
+                if code != 235 {
+                    self.state = SmtpState::Failed;
+                    return Err(SmtpError::UnexpectedServerReply { code, text: joined });
+                }
+                let mf = self.mail_from.clone();
+                self.queue_cmd(&format!("MAIL FROM:<{}>", mf));
+                self.state = SmtpState::WaitMailFromAck;
+            }
+            SmtpState::WaitMailFromAck => {
+                if code != 250 {
+                    self.state = SmtpState::Failed;
+                    return Err(SmtpError::UnexpectedServerReply { code, text: joined });
+                }
+                let first_rcpt = self.rcpt_to[0].clone();
+                self.queue_cmd(&format!("RCPT TO:<{}>", first_rcpt));
+                self.state = SmtpState::WaitRcptToAck(0);
+            }
+            SmtpState::WaitRcptToAck(idx) => {
+                if code != 250 && code != 251 {
+                    self.state = SmtpState::Failed;
+                    return Err(SmtpError::UnexpectedServerReply { code, text: joined });
+                }
+                if idx + 1 < self.rcpt_to.len() {
+                    let next_rcpt = self.rcpt_to[idx + 1].clone();
+                    self.queue_cmd(&format!("RCPT TO:<{}>", next_rcpt));
+                    self.state = SmtpState::WaitRcptToAck(idx + 1);
+                } else {
+                    self.queue_cmd("DATA");
+                    self.state = SmtpState::WaitDataReady;
+                }
+            }
+            SmtpState::WaitDataReady => {
+                if code != 354 {
+                    self.state = SmtpState::Failed;
+                    return Err(SmtpError::UnexpectedServerReply { code, text: joined });
+                }
+                let stuffed = dot_stuff_smtp_data(&self.raw_payload);
+                self.tx_buf.extend_from_slice(&stuffed);
+                self.state = SmtpState::WaitDataAccepted;
+            }
+            SmtpState::WaitDataAccepted => {
+                if code != 250 {
+                    self.state = SmtpState::Failed;
+                    return Err(SmtpError::UnexpectedServerReply { code, text: joined });
+                }
+                self.queue_cmd("QUIT");
+                self.state = SmtpState::WaitQuitAck;
+            }
+            SmtpState::WaitQuitAck => {
+                self.state = SmtpState::Completed;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        EmailMessage, SmtpAuth, SmtpClient, SmtpState, dkim_sign_ed25519, dkim_verify_ed25519,
+    };
+    use rattle_crypto::ed25519::ed25519_public_key;
+    use rattle_time::UtcDateTime;
+
+    #[test]
+    fn mime_builder_ed25519_dkim_signature_and_smtp_starttls_transaction() {
+        let dt = UtcDateTime::new(2026, 12, 21, 10, 30, 0, 0).unwrap();
+        let email = EmailMessage::new(
+            "alerts@example.org",
+            vec![std::string::String::from("ops@example.org")],
+            "Settlement Report",
+            "msg-001@example.org",
+            dt,
+            "Line 1\r\n.Dot-leading line!\r\n",
+        )
+        .with_html("<b>Line 1</b>")
+        .with_attachment("report.csv", "text/csv", b"id,amount\n1,100\n".to_vec());
+
+        let raw_msg = email.build_rfc5322("bndry42").unwrap();
+        let dkim_seed = [0x37u8; 32];
+        let dkim_pk = ed25519_public_key(&dkim_seed);
+        let signed_msg =
+            dkim_sign_ed25519(&raw_msg, "example.org", "sel2026", 1_797_849_000, &dkim_seed)
+                .unwrap();
+
+        assert!(dkim_verify_ed25519(&signed_msg, &dkim_pk).unwrap());
+        let tampered = signed_msg.replace("Settlement Report", "Forged Subject");
+        assert!(!dkim_verify_ed25519(&tampered, &dkim_pk).unwrap());
+
+        // Drive full STARTTLS + AUTH PLAIN + DATA dot-stuffing SMTP state machine
+        let mut client = SmtpClient::new_transaction(
+            "mailer.example.org",
+            true,
+            SmtpAuth::Plain {
+                username: std::string::String::from("alerts@example.org"),
+                password: std::string::String::from("s3cr3t"),
+            },
+            "alerts@example.org",
+            vec![std::string::String::from("ops@example.org")],
+            ".leading-dot-line\r\nnormal-line\r\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            client.feed_bytes(b"220 smtp.example.org ESMTP\r\n").unwrap(),
+            SmtpState::WaitEhloPreTls
+        );
+        assert_eq!(client.take_tx(), b"EHLO mailer.example.org\r\n");
+
+        assert_eq!(
+            client
+                .feed_bytes(b"250-smtp.example.org\r\n250 STARTTLS\r\n")
+                .unwrap(),
+            SmtpState::WaitStartTlsAck
+        );
+        assert_eq!(client.take_tx(), b"STARTTLS\r\n");
+
+        assert_eq!(
+            client.feed_bytes(b"220 Ready to start TLS\r\n").unwrap(),
+            SmtpState::ReadyForTlsUpgrade
+        );
+        client.notify_tls_upgraded();
+        assert_eq!(client.take_tx(), b"EHLO mailer.example.org\r\n");
+
+        assert_eq!(
+            client
+                .feed_bytes(b"250-smtp.example.org\r\n250 AUTH PLAIN\r\n")
+                .unwrap(),
+            SmtpState::WaitAuthAck
+        );
+        assert!(client.take_tx().starts_with(b"AUTH PLAIN "));
+
+        client.feed_bytes(b"235 2.7.0 Authentication successful\r\n").unwrap();
+        assert_eq!(client.take_tx(), b"MAIL FROM:<alerts@example.org>\r\n");
+
+        client.feed_bytes(b"250 2.1.0 Ok\r\n").unwrap();
+        assert_eq!(client.take_tx(), b"RCPT TO:<ops@example.org>\r\n");
+
+        client.feed_bytes(b"250 2.1.5 Ok\r\n").unwrap();
+        assert_eq!(client.take_tx(), b"DATA\r\n");
+
+        client.feed_bytes(b"354 End data with <CR><LF>.<CR><LF>\r\n").unwrap();
+        // Leading `.` MUST be dot-stuffed to `..leading-dot-line`!
+        assert_eq!(
+            client.take_tx(),
+            b"..leading-dot-line\r\nnormal-line\r\n.\r\n"
+        );
+
+        client.feed_bytes(b"250 2.0.0 Queued\r\n").unwrap();
+        assert_eq!(client.take_tx(), b"QUIT\r\n");
+        assert_eq!(
+            client.feed_bytes(b"221 2.0.0 Bye\r\n").unwrap(),
+            SmtpState::Completed
+        );
+    }
+}

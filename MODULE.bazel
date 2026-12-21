@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""rattle-smtp: Sans-I/O RFC 5321 SMTP client, RFC 5322 MIME email builder, and RFC 8463 Ed25519 DKIM signer."""
+
+module(
+    name = "rattle_smtp",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+bazel_dep(name = "rattle_bigint", version = "0.1.0")
+bazel_dep(name = "rattle_crypto", version = "0.2.0")
+bazel_dep(name = "rattle_time", version = "0.1.0")
+
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
+
+git_override(
+    module_name = "rattle_bigint",
+    commit = "118e6d0db990fa526535d1d1b33c6cfb2dc579e5",
+    remote = "https://github.com/PraxisGrove/rattle-bigint.git",
+)
+
+git_override(
+    module_name = "rattle_crypto",
+    commit = "3fd6786b14c2e31ecfbfdbfc8897f90d012296db",
+    remote = "https://github.com/PraxisGrove/rattle-crypto.git",
+)
+
+git_override(
+    module_name = "rattle_time",
+    commit = "a0c75f91e3c792e3edfb6509529ebdc09467f449",
+    remote = "https://github.com/PraxisGrove/rattle-time.git",
+)

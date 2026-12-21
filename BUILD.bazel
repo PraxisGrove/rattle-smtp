@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rattle_smtp",
+    proved = False,
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rattle//library/std",
+        "@rattle_crypto//:rattle_crypto",
+        "@rattle_time//:rattle_time",
+    ],
+)
+
+rattle_test(
+    name = "rattle_smtp_test",
+    crate = ":rattle_smtp",
+    proved = False,
+)
