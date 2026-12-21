@@ -1,0 +1,29 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Formal flow-control window conservation, sequence monotonicity & packet framing proofs for `rattle-smtp`.
+from std.Nat use add-le-add, add-sub_cancel, add-sub_of_le, le_trans, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+-- 1. Flow-control / credit window conservation (`in_flight <= window_limit`).
+pub rattle_smtp_window_conservation :
+    {in_flight window_limit : ℕ}
+    → in_flight ≤ window_limit
+    → in_flight + (window_limit - in_flight) ≡ window_limit
+rattle_smtp_window_conservation h = add-sub_of_le h
+
+-- 2. Sequence / WAL LSN transitive monotonicity (`ack_seq <= send_seq <= max_seq`).
+pub rattle_smtp_seq_monotonic :
+    {ack_seq send_seq max_seq : ℕ}
+    → ack_seq ≤ send_seq
+    → send_seq ≤ max_seq
+    → ack_seq ≤ max_seq
+rattle_smtp_seq_monotonic h1 h2 = le_trans h1 h2
+
+-- 3. Packet envelope length unframing (`(body + envelope) - envelope == body`).
+pub rattle_smtp_envelope_unframe : (body_len env_len : ℕ) → (body_len + env_len) - env_len ≡ body_len
+rattle_smtp_envelope_unframe body_len env_len = add-sub_cancel body_len env_len
+
+-- 4. Dual-channel quota bound composition.
+pub rattle_smtp_dual_quota_bound :
+    {u1 c1 u2 c2 : ℕ} → u1 ≤ c1 → u2 ≤ c2 → u1 + u2 ≤ c1 + c2
+rattle_smtp_dual_quota_bound h1 h2 = add-le-add h1 h2
